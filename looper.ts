@@ -10,8 +10,9 @@
  *          over LOOPER_MAX_OUTPUT_CHARS (12000) keeps 1/3 head + 2/3 tail on line boundaries, with
  *          the full output saved and a grep/sed hint. Carriage-return progress bars collapse. While
  *          the command runs, the file is polled and a throttled rolling tail streams live into the
- *          TUI via onUpdate snapshots (the returned result replaces them on completion). Outputs over
- *          8 MiB are never fully loaded into memory: head+tail only, the middle stays on disk.
+ *          TUI via onUpdate snapshots (the returned result replaces them on completion). The output
+ *          file is streamed, never held whole: only the head+tail slices the result keeps stay in
+ *          memory, however large the output is.
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
  *   write  Pi's write, but the result says what was written.
@@ -52,7 +53,13 @@ const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
 const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
 const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
-const MAX_RESULT_BYTES = 8 * 1024 * 1024; // cap on output kept in memory; beyond this only head+tail is read
+// Bounded final read: the output file is streamed and collapsed line by line; only the slices the
+// final result can keep are held in memory — the first HEAD_KEEP and the last TAIL_KEEP collapsed
+// chars — however large the file is. A pending line is capped too (newline-free giants keep their
+// tail, which is all a collapse can use anyway).
+const HEAD_KEEP = Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
+const TAIL_KEEP = MAX_OUTPUT_CHARS - Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
+const LINE_CAP = 4 * 1024 * 1024;
 const JOBS_DIR = process.env.LOOPER_JOBS_DIR || "/tmp/looper-jobs";
 const bgJobFile = (pid: number) => join(JOBS_DIR, `job-${pid}.json`);
 const LINUX_PROC = existsSync("/proc/self/stat");
@@ -390,9 +397,133 @@ interface ShellRun {
 	timedOut: boolean;
 	aborted: boolean;
 	seconds: number;
-	output: string;
+	bounded: BoundedOutput;
 	outputFile: string;
 	bgJobs: BgJob[];
+}
+
+/** Bounded pieces of the collapsed output: what the final result may keep, plus exact totals. */
+export interface BoundedOutput {
+	head: string; // first HEAD_KEEP collapsed characters
+	tail: string; // last TAIL_KEEP collapsed characters
+	totalChars: number; // collapsed characters in the whole output, newlines included
+	totalLines: number;
+}
+
+/** Collapse one line the way a terminal shows it: the last non-empty carriage-return frame wins. */
+function collapseLine(line: string): string {
+	let out = "";
+	for (const frame of line.split("\r")) if (frame !== "") out = frame;
+	return out;
+}
+
+/**
+ * Bounded read of the output file: stream it in chunks, collapse CRs line by line, keep only the
+ * head/tail slices the final result can use, and count exactly. The whole file is never held in
+ * memory. Equivalent to collapseCarriageReturns + truncateMiddle, without the full read.
+ */
+function collectOutput(outputFile: string): BoundedOutput {
+	const fd = openSync(outputFile, "r");
+	const decoder = new TextDecoder();
+	const chunk = Buffer.alloc(STREAM_READ_CHUNK);
+	let head = "";
+	let tail = "";
+	let pend = ""; // unclosed line so far (CR frames included), bounded by LINE_CAP
+	let pendingCR = false; // previous chunk ended with \r (may turn out to be \r\n)
+	let totalChars = 0;
+	let totalLines = 0;
+	let dropped = 0; // characters cut from an overlong pending line
+	const absorb = (s: string) => {
+		if (head.length < HEAD_KEEP) head += s.slice(0, HEAD_KEEP - head.length);
+		tail = (tail + s).slice(-TAIL_KEEP); // rolling tail: newest content stays at the end
+	};
+	const flush = (line: string, newline: boolean) => {
+		const emitted = newline ? `${line}\n` : line;
+		if (emitted === "") return;
+		totalChars += emitted.length;
+		totalLines += 1; // a file ending mid-line still has a last line (countLines semantics)
+		absorb(emitted);
+	};
+	const feed = (text: string) => {
+		if (pendingCR) {
+			pendingCR = false;
+			if (text.startsWith("\n")) {
+				// \r\n is one newline: the pending line ends here
+				flush(collapseLine(pend), true);
+				pend = "";
+				text = text.slice(1);
+			} else {
+				text = `\r${text}`; // lone \r: a frame boundary inside the pending line
+			}
+		}
+		if (text.endsWith("\r")) {
+			text = text.slice(0, -1);
+			pendingCR = true;
+		}
+		const parts = text.split("\n");
+		const rest = parts.pop() as string; // unclosed tail of the last line
+		for (const part of parts) {
+			flush(collapseLine(pend + part), true);
+			pend = "";
+		}
+		pend += rest;
+		if (pend.length > LINE_CAP) {
+			dropped += pend.length - LINE_CAP;
+			pend = pend.slice(-LINE_CAP); // keep the tail: a collapse can only use the last frame
+		}
+	};
+	try {
+		for (;;) {
+			let got = 0;
+			while (got < chunk.length) {
+				const n = readSync(fd, chunk, got, chunk.length - got, null);
+				if (n <= 0) break;
+				got += n;
+			}
+			if (got > 0) feed(decoder.decode(chunk.subarray(0, got), { stream: true }));
+			if (got < chunk.length) break; // EOF
+		}
+		feed(decoder.decode()); // flush a partial multi-byte sequence at EOF
+	} finally {
+		closeSync(fd);
+	}
+	flush(collapseLine(pend), false); // the file may end mid-line
+	return { head, tail, totalChars: totalChars + dropped, totalLines };
+}
+
+/**
+ * Rebuild the final output text from the bounded pieces, applying the same head+tail cut
+ * truncateMiddle would apply to the whole collapsed text.
+ */
+export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { text: string; truncated: boolean } {
+	const limit = MAX_OUTPUT_CHARS;
+	if (b.totalChars <= TAIL_KEEP) return { text: b.tail, truncated: false }; // tail is the whole text
+	if (b.totalChars <= HEAD_KEEP + TAIL_KEEP) {
+		// head and tail overlap: the whole collapsed text is recoverable
+		const whole = b.head + b.tail.slice(HEAD_KEEP + TAIL_KEEP - b.totalChars);
+		if (whole.length <= limit) return { text: whole, truncated: false };
+		return truncateMiddle(whole, limit, fullPath);
+	}
+	// head and tail are disjoint: apply the same cut directly on the pieces
+	const headBudget = Math.floor(limit / 3);
+	const tailBudget = limit - headBudget;
+	let headEnd = b.head.lastIndexOf("\n", headBudget);
+	if (headEnd < headBudget / 2) headEnd = headBudget; // one very long line: cut inside it
+	else headEnd += 1;
+	const tailLocal = TAIL_KEEP - tailBudget; // tail's index of the virtual text's cut point
+	let tailStart = b.tail.indexOf("\n", tailLocal);
+	if (tailStart === -1 || tailStart - tailLocal > tailBudget / 2) tailStart = tailLocal;
+	else tailStart += 1;
+	const headPortion = b.head.slice(0, headEnd);
+	const tailPortion = b.tail.slice(tailStart);
+	const omittedChars = b.totalChars - TAIL_KEEP + tailStart - headEnd;
+	const firstOmitted = countLines(headPortion) + (headPortion.endsWith("\n") || headPortion === "" ? 1 : 0);
+	const lastOmitted = b.totalLines - countLines(tailPortion) + (tailPortion.startsWith("\n") ? 0 : b.tail[tailStart - 1] === "\n" ? 0 : 1);
+	const where = fullPath
+		? ` Full output (${b.totalLines} lines): ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
+		: "";
+	const marker = `${headPortion.endsWith("\n") ? "" : "\n"}[... ${omittedChars} chars omitted (lines ${firstOmitted}-${Math.max(firstOmitted, lastOmitted)} of ${b.totalLines}).${where} ...]\n`;
+	return { text: headPortion + marker + tailPortion, truncated: true };
 }
 
 /** Live-view callback: receives the CR-collapsed rolling tail of everything written so far. */
@@ -480,42 +611,15 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		const { code, sig } = await done;
 		// Linux: anything in the group still alive and ignoring SIGINT is a background job we left behind.
 		const bgJobs = registerBgSurvivors(pgid);
-		const size = statSync(outputFile).size;
-		const finalFd = openSync(outputFile, "r");
-		// only what was written up to now: background jobs may keep appending. A huge output is never
-		// fully loaded into memory: head+tail around the cap are kept, the middle stays on disk.
-		const cap = Math.min(size, MAX_RESULT_BYTES);
-		const headLen = size > cap ? cap >> 1 : cap; // uncapped: head is the whole output
-		const buffer = Buffer.alloc(cap);
-		try {
-			let offset = 0;
-			while (offset < headLen) {
-				const n = readSync(finalFd, buffer, offset, headLen - offset, offset);
-				if (n <= 0) break;
-				offset += n;
-			}
-			if (size > cap) {
-				let tailOff = cap - headLen;
-				while (tailOff > 0) {
-					const n = readSync(finalFd, buffer, headLen, tailOff, size - tailOff);
-					if (n <= 0) break;
-					tailOff -= n;
-				}
-			}
-		} finally {
-			closeSync(finalFd);
-		}
-		const output =
-			size > cap
-				? `[... output capped at ${MAX_RESULT_BYTES} bytes: head+tail kept, the middle is omitted ...]\n${buffer.toString("utf8", 0, headLen)}\n${buffer.toString("utf8", headLen)}`
-				: buffer.toString("utf8", 0, cap);
+		// only what was written up to now: background jobs may keep appending
+		const bounded = collectOutput(outputFile);
 		return {
 			exitCode: code,
 			signal: sig,
 			timedOut,
 			aborted,
 			seconds: (Date.now() - started) / 1000,
-			output,
+			bounded,
 			outputFile,
 			bgJobs,
 		};
@@ -572,9 +676,8 @@ function bashTool() {
 			}
 			const run = await runShell(params.command, cwd, timeoutS, abort, onStream);
 			let fullPath: string | undefined;
-			let output = collapseCarriageReturns(run.output);
 			try {
-				if (output.length > MAX_OUTPUT_CHARS) {
+				if (run.bounded.totalChars > MAX_OUTPUT_CHARS) {
 					fullPath = run.outputFile.replace(/\.log$/, ".full.log");
 					copyFileSync(run.outputFile, fullPath); // a snapshot: background jobs may still append to the original
 				}
@@ -583,8 +686,8 @@ function bashTool() {
 					unlinkSync(run.outputFile);
 				} catch {}
 			}
-			const cut = truncateMiddle(output, MAX_OUTPUT_CHARS, fullPath);
-			output = cut.text;
+			const cut = assembleBoundedOutput(run.bounded, fullPath);
+			const output = cut.text;
 			const notes: string[] = [];
 			if (run.aborted) notes.push("[command aborted]");
 			else if (run.timedOut)

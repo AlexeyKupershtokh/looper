@@ -224,13 +224,29 @@ describe("bash execution", () => {
 		expect(res.structuredContent.full_output_path).toBe(full);
 	});
 
-	test("huge output is capped in memory, head+tail kept", async () => {
-		const res = await runBash("head -c 9000000 /dev/zero | tr '\\0' 'x'"); // 9 MB > MAX_RESULT_BYTES
+	test("huge output is bounded in memory, head+tail kept", async () => {
+		// 9 MB single-line output: the file is streamed, never held whole; the result stays small
+		const res = await runBash("head -c 9000000 /dev/zero | tr '\\0' 'x'");
 		const text: string = res.content[0].text;
-		expect(text).toContain("output capped at 8388608 bytes");
+		expect(text).toContain("chars omitted");
 		expect(text.length).toBeLessThan(20_000); // head+tail only, never the whole 9 MB
 		expect(res.structuredContent.truncated).toBe(true);
 	}, 60_000);
+
+	test("output just over the limit truncates with exact counts", async () => {
+		// 13 000 chars > 12 000 limit: the marker must report the true omitted count
+		const res = await runBash("head -c 13000 /dev/zero | tr '\\0' 'y'");
+		const text: string = res.content[0].text;
+		expect(text).toMatch(/\[\.\.\. \d+ chars omitted/);
+		expect(text.length).toBeLessThan(13_500);
+		expect(res.structuredContent.truncated).toBe(true);
+	}, 30_000);
+
+	test("output just under the limit is returned whole", async () => {
+		const res = await runBash("head -c 11999 /dev/zero | tr '\\0' 'z'");
+		expect(res.content[0].text).toBe("z".repeat(11999));
+		expect(res.structuredContent.truncated).toBe(false);
+	}, 30_000);
 
 	test("huge CR output that collapses small is NOT marked truncated (review bug 2)", async () => {
 		// 20 000 progress frames: raw output is ~240 KB, collapsed output is one short line.
