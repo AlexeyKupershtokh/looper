@@ -331,8 +331,22 @@ function removeBgJob(pid: number): void {
 	} catch {}
 }
 
+/** Drop full-output snapshots older than maxAgeMs; they are never cleaned otherwise. */
+export function gcStaleSnapshots(maxAgeMs = 24 * 3600 * 1000): void {
+	try {
+		const cutoff = Date.now() - maxAgeMs;
+		for (const entry of readdirSync(OUTPUT_DIR)) {
+			if (!entry.endsWith(".full.log")) continue;
+			const stale = join(OUTPUT_DIR, entry);
+			try {
+				if (statSync(stale).mtimeMs < cutoff) unlinkSync(stale);
+			} catch {}
+		}
+	} catch {}
+}
+
 /** True while the job's process is alive, not a zombie, and the pid was not reused. */
-function isSameAliveJob(job: BgJob): boolean {
+export function isSameAliveJob(job: BgJob): boolean {
 	const state = procState(job.pid);
 	return state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
 }
@@ -672,17 +686,7 @@ function writeTool(cwd: string) {
 
 export default function looper(pi: ExtensionAPI) {
 	const cwd = process.cwd();
-	// opportunistic: drop full-output snapshots older than a day (they are never cleaned otherwise)
-	try {
-		const cutoff = Date.now() - 24 * 3600 * 1000;
-		for (const entry of readdirSync(OUTPUT_DIR)) {
-			if (!entry.endsWith(".full.log")) continue;
-			const stale = join(OUTPUT_DIR, entry);
-			try {
-				if (statSync(stale).mtimeMs < cutoff) unlinkSync(stale);
-			} catch {}
-		}
-	} catch {}
+	gcStaleSnapshots();
 	pi.registerTool(bashTool() as any);
 	pi.registerTool(readTool(cwd) as any);
 	pi.registerTool(editTool(cwd) as any);
@@ -750,7 +754,8 @@ export default function looper(pi: ExtensionAPI) {
 			}
 			const jobDesc = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
 			const treeOf = (job: BgJob) => (LINUX_PROC ? jobTree(job.pid) : [job.pid]);
-			for (const job of selected) for (const pid of treeOf(job)) signal(pid, "SIGTERM");
+			// never signal a job whose pid was reused or is already gone
+			for (const job of selected) if (!LINUX_PROC || isSameAliveJob(job)) for (const pid of treeOf(job)) signal(pid, "SIGTERM");
 			const deadline = Date.now() + KILL_GRACE_MS;
 			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && isSameAliveJob(job))) {
 				await new Promise((r) => setTimeout(r, 50));

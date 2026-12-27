@@ -7,7 +7,8 @@
  * against thin stub bases.
  */
 import { afterAll, describe, expect, test, mock } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,7 +19,11 @@ const typeStub: any = new Proxy(function () {} as any, {
 	apply: () => typeStub,
 });
 
-function fakeBase(name: string) {
+// cwd each stub base was created with (for the ctx.cwd-honoring test)
+const seenCwds: Record<string, string[]> = {};
+
+function fakeBase(name: string, cwd?: string) {
+	if (cwd !== undefined) (seenCwds[name] ||= []).push(cwd);
 	return {
 		name,
 		label: name,
@@ -39,9 +44,9 @@ function fakeBase(name: string) {
 }
 
 mock.module("@earendil-works/pi-coding-agent", () => ({
-	createReadToolDefinition: (_cwd: string) => fakeBase("read"),
-	createEditToolDefinition: (_cwd: string) => fakeBase("edit"),
-	createWriteToolDefinition: (_cwd: string) => fakeBase("write"),
+	createReadToolDefinition: (cwd: string) => fakeBase("read", cwd),
+	createEditToolDefinition: (cwd: string) => fakeBase("edit", cwd),
+	createWriteToolDefinition: (cwd: string) => fakeBase("write", cwd),
 }));
 mock.module("typebox", () => ({ Type: typeStub }));
 
@@ -50,7 +55,7 @@ const sandbox = mkdtempSync(join(tmpdir(), "looper-test-"));
 process.env.LOOPER_JOBS_DIR = join(sandbox, "jobs");
 process.env.LOOPER_OUTPUT_DIR = join(sandbox, "output");
 
-const { default: looper, collapseCarriageReturns, truncateMiddle, loadBgJobs } = await import("../looper");
+const { default: looper, collapseCarriageReturns, truncateMiddle, loadBgJobs, gcStaleSnapshots, isSameAliveJob } = await import("../looper");
 
 const tools: Record<string, any> = {};
 const handlers: Record<string, (event: any) => Promise<void>> = {};
@@ -103,6 +108,38 @@ describe("pure functions", () => {
 		expect(res.text).toContain("grep -n");
 		expect(res.text).not.toContain("line-50\n"); // the middle is gone
 	});
+
+	test("truncateMiddle edges: empty, exact fit, one giant line, tiny limit", () => {
+		expect(truncateMiddle("", 10)).toEqual({ text: "", truncated: false });
+		const exact = "a".repeat(50);
+		expect(truncateMiddle(exact, 50)).toEqual({ text: exact, truncated: false });
+		// a single 10k line with a 100 limit: cut inside the line, head+tail both present
+		const oneLine = "x".repeat(10_000);
+		const res = truncateMiddle(oneLine, 100);
+		expect(res.truncated).toBe(true);
+		expect(res.text).toContain("chars omitted");
+		expect(res.text.length).toBeLessThanOrEqual(100 + 200); // marker adds bounded slack
+		// limit smaller than any useful content: still bounded, still marked
+		const tiny = truncateMiddle(oneLine, 5);
+		expect(tiny.truncated).toBe(true);
+		expect(tiny.text.length).toBeLessThan(300);
+	});
+
+	test("collapseCarriageReturns edges: empty and CR-only", () => {
+		expect(collapseCarriageReturns("")).toBe("");
+		expect(collapseCarriageReturns("\r")).toBe("");
+		expect(collapseCarriageReturns("\r\r\r")).toBe("");
+	});
+
+	test("isSameAliveJob: alive self, reused tick, missing pid", () => {
+		const self = { pid: process.pid, pgid: process.pid, cmd: "self", startedTick: 0, startedAtMs: Date.now() };
+		// real startedTick of this process from /proc, then a wrong one on purpose
+		const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+		const realTick = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+		expect(isSameAliveJob({ ...self, startedTick: realTick })).toBe(true);
+		expect(isSameAliveJob({ ...self, startedTick: realTick + 1 })).toBe(false); // pid reused
+		expect(isSameAliveJob({ ...self, pid: 999_999, startedTick: realTick })).toBe(false); // gone
+	}, 10_000);
 });
 
 describe("argument handling", () => {
@@ -195,6 +232,16 @@ describe("bash execution", () => {
 		expect(res.structuredContent.truncated).toBe(true);
 	}, 60_000);
 
+	test("huge CR output that collapses small is NOT marked truncated (review bug 2)", async () => {
+		// 20 000 progress frames: raw output is ~240 KB, collapsed output is one short line.
+		// The old code flagged truncated:true and saved a full snapshot for this; now it must not.
+		const res = await runBash("for i in $(seq 1 20000); do printf 'progress %d\\r' $i; done");
+		expect(res.content[0].text).toContain("progress 20000");
+		expect(res.structuredContent.truncated).toBe(false);
+		expect(res.details.fullOutputPath).toBeUndefined();
+		expect(res.structuredContent.output).toBe(res.content[0].text); // capped output, not raw
+	}, 30_000);
+
 	test("timeout stops the call and explains recovery", async () => {
 		const started = Date.now();
 		const res = await runBash("sleep 5", { timeout: 1 });
@@ -243,6 +290,15 @@ describe("bash execution", () => {
 		expect(res.content[0].text).toBe("quiet");
 	});
 
+	test("live stream keeps multi-byte characters intact (no U+FFFD)", async () => {
+		const updates: string[] = [];
+		const res = await runBash("for i in 1 2 3; do echo 'привет мир 🚀'; sleep 0.3; done", {
+			onUpdate: (u: any) => updates.push(u.content?.[0]?.text ?? ""),
+		});
+		expect(res.content[0].text).toContain("привет мир 🚀");
+		for (const u of updates) expect(u).not.toContain("\uFFFD");
+	}, 15_000);
+
 	test.skipIf(process.platform !== "linux")("background jobs survive a timed-out call", async () => {
 		const marker = join(workdir, "bg.log");
 		const res = await runBash(`rm -f bg.log; (for i in 1 2 3 4 5; do echo tick-$i >> bg.log; sleep 0.4; done) & sleep 20`, { timeout: 1 });
@@ -286,6 +342,17 @@ describe("read/edit/write wrapping", () => {
 	test("write reports lines and bytes", async () => {
 		const res = await tools.write.execute("id", { path: "/x", content: "hello\nworld" }, undefined, undefined, { cwd: workdir });
 		expect(res.content[0].text).toBe("Wrote /x (2 lines, 11 bytes).");
+	});
+
+	test("read/edit/write honor a ctx.cwd that changed since registration", async () => {
+		// registration captured process.cwd(); a later call with a different ctx.cwd must recreate the base there
+		await tools.read.execute("id", { path: "/x" }, undefined, undefined, { cwd: workdir });
+		await tools.edit.execute("id", { path: "/x", edits: [{ oldText: "a", newText: "b" }] }, undefined, undefined, { cwd: workdir });
+		await tools.write.execute("id", { path: "/x", content: "c" }, undefined, undefined, { cwd: workdir });
+		for (const name of ["read", "edit", "write"]) {
+			const seen = seenCwds[name] ?? [];
+			expect(seen.at(-1)).toBe(workdir);
+		}
 	});
 });
 
@@ -400,4 +467,77 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		expect(fresh.length).toBeGreaterThanOrEqual(1);
 		for (const job of fresh) expect(job.cmd).not.toMatch(/[\r\n]/);
 	}, 15_000);
+
+	// finds a live pid whose cmdline contains `needle`, or undefined
+	const findByCmd = (needle: string): number | undefined => {
+		for (const entry of readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			try {
+				if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(needle)) return Number(entry);
+			} catch {}
+		}
+		return undefined;
+	};
+
+	test("kill takes the job's whole process tree, not just its pid", async () => {
+		// a waiting subshell job with two sleeping children: killing the job must not orphan them
+		// (the subshell stays alive on `wait`, so the registration cannot race it into a zombie)
+		const before = new Set(loadBgJobs().map((job) => job.pid));
+		await runBash("(sleep 48 & sleep 49 & wait) & echo started");
+		const job = loadBgJobs().find((entry) => !before.has(entry.pid) && entry.cmd.includes("wait"));
+		expect(job).toBeDefined();
+		await commands["looper-jobs"].handler(`kill ${job!.pid}`, { ui: fakeUi([]) });
+		const deadline = Date.now() + 3_000;
+		while (Date.now() < deadline && (existsSync(`/proc/${job!.pid}`) || findByCmd("sleep 48") !== undefined || findByCmd("sleep 49") !== undefined)) await Bun.sleep(100);
+		expect(existsSync(`/proc/${job!.pid}`)).toBe(false);
+		expect(findByCmd("sleep 48")).toBeUndefined(); // children died with the job, not orphaned
+		expect(findByCmd("sleep 49")).toBeUndefined();
+	}, 20_000);
+
+	test("kill never signals a job whose pid was reused (stale startedTick)", async () => {
+		// a live victim process + a registry entry pointing at it with the WRONG startedTick:
+		// the guard must refuse to signal it and prune the stale entry instead
+		const victim = spawn("sleep", ["30"], { stdio: "ignore" });
+		mkdirSync(join(sandbox, "jobs"), { recursive: true });
+		writeFileSync(
+			join(sandbox, "jobs", `job-${victim.pid}.json`),
+			JSON.stringify({ pid: victim.pid, pgid: victim.pid, cmd: "victim", startedTick: 1, startedAtMs: Date.now() }),
+		);
+		const notes: string[] = [];
+		await commands["looper-jobs"].handler(`kill ${victim.pid}`, { ui: fakeUi(notes) });
+		expect(notes.join(" ")).toContain("No background job matches"); // pruned before selection
+		expect(existsSync(`/proc/${victim.pid}`)).toBe(true); // victim untouched
+		victim.kill("SIGKILL");
+	}, 15_000);
+
+	test("abort tears down the whole group, including background jobs (documented)", async () => {
+		const ac = new AbortController();
+		const pending = runBash("(sleep 46) & sleep 10", { signal: ac.signal });
+		setTimeout(() => ac.abort(), 300);
+		const res = await pending;
+		expect(res.isError).toBe(true);
+		expect(res.content[0].text).toContain("[command aborted]");
+		const deadline = Date.now() + 3_000;
+		while (Date.now() < deadline && findByCmd("sleep 46") !== undefined) await Bun.sleep(100);
+		expect(findByCmd("sleep 46")).toBeUndefined(); // abort kills the group, unlike a timeout
+	}, 15_000);
+
+	test("gcStaleSnapshots removes only old .full.log files", () => {
+		const dir = process.env.LOOPER_OUTPUT_DIR as string;
+		mkdirSync(dir, { recursive: true });
+		const stale = join(dir, "old.full.log");
+		const fresh = join(dir, "fresh.full.log");
+		const plain = join(dir, "run-1.log");
+		writeFileSync(stale, "x");
+		writeFileSync(fresh, "x");
+		writeFileSync(plain, "x");
+		const twoDaysAgo = new Date(Date.now() - 48 * 3600 * 1000);
+		utimesSync(stale, twoDaysAgo, twoDaysAgo);
+		gcStaleSnapshots(24 * 3600 * 1000);
+		expect(existsSync(stale)).toBe(false);
+		expect(existsSync(fresh)).toBe(true);
+		expect(existsSync(plain)).toBe(true); // not a snapshot: untouched
+		rmSync(fresh, { force: true });
+		rmSync(plain, { force: true });
+	});
 });
