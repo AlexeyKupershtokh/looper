@@ -12,7 +12,8 @@
  *          the command runs, the file is polled and a throttled rolling tail streams live into the
  *          TUI via onUpdate snapshots (the returned result replaces them on completion). The output
  *          file is streamed, never held whole: only the head+tail slices the result keeps stay in
- *          memory, however large the output is.
+ *          memory, however large the output is. Beyond FAST_PATH_BYTES (64 MiB) the exact-count
+ *          pass is skipped: byte-level slices on line boundaries, approximate-size marker.
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
  *   write  Pi's write, but the result says what was written.
