@@ -248,6 +248,16 @@ describe("bash execution", () => {
 		expect(res.structuredContent.truncated).toBe(false);
 	}, 30_000);
 
+	test("huge output takes the fast path: no full pass, approximate marker", async () => {
+		// 70 MB > FAST_PATH_BYTES: byte-level head/tail only, "~70 MB omitted" marker
+		const res = await runBash("head -c 70000000 /dev/zero | tr '\\0' 'w'");
+		const text: string = res.content[0].text;
+		expect(text).toContain("~70 MB omitted");
+		expect(text.length).toBeLessThan(20_000);
+		expect(res.structuredContent.truncated).toBe(true);
+		expect(existsSync(res.details.fullOutputPath)).toBe(true);
+	}, 60_000);
+
 	test("huge CR output that collapses small is NOT marked truncated (review bug 2)", async () => {
 		// 20 000 progress frames: raw output is ~240 KB, collapsed output is one short line.
 		// The old code flagged truncated:true and saved a full snapshot for this; now it must not.

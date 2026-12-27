@@ -60,6 +60,9 @@ const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file p
 const HEAD_KEEP = Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
 const TAIL_KEEP = MAX_OUTPUT_CHARS - Math.floor(MAX_OUTPUT_CHARS / 3) + 2;
 const LINE_CAP = 4 * 1024 * 1024;
+// Beyond this size the exact-count pass (one full stream, needed for "lines X-Y of Z") is not
+// worth its time: byte-level head/tail slices and an approximate size marker instead.
+const FAST_PATH_BYTES = 64 * 1024 * 1024;
 const JOBS_DIR = process.env.LOOPER_JOBS_DIR || "/tmp/looper-jobs";
 const bgJobFile = (pid: number) => join(JOBS_DIR, `job-${pid}.json`);
 const LINUX_PROC = existsSync("/proc/self/stat");
@@ -406,8 +409,21 @@ interface ShellRun {
 export interface BoundedOutput {
 	head: string; // first HEAD_KEEP collapsed characters
 	tail: string; // last TAIL_KEEP collapsed characters
-	totalChars: number; // collapsed characters in the whole output, newlines included
+	totalChars: number; // collapsed characters in the whole output, newlines included (bytes on the fast path)
 	totalLines: number;
+	exact: boolean; // false on the fast path: totals are approximate, marker drops line numbers
+}
+
+function humanBytes(n: number): string {
+	// decimal units: a human-readable marker, not a filesystem listing
+	const units = ["B", "KB", "MB", "GB", "TB"];
+	let v = n;
+	let u = 0;
+	while (v >= 1000 && u < units.length - 1) {
+		v /= 1000;
+		u += 1;
+	}
+	return `${v >= 10 || u === 0 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
 }
 
 /** Collapse one line the way a terminal shows it: the last non-empty carriage-return frame wins. */
@@ -423,6 +439,8 @@ function collapseLine(line: string): string {
  * memory. Equivalent to collapseCarriageReturns + truncateMiddle, without the full read.
  */
 function collectOutput(outputFile: string): BoundedOutput {
+	const size = statSync(outputFile).size;
+	if (size > FAST_PATH_BYTES) return collectOutputFast(outputFile, size);
 	const fd = openSync(outputFile, "r");
 	const decoder = new TextDecoder();
 	const chunk = Buffer.alloc(STREAM_READ_CHUNK);
@@ -488,7 +506,43 @@ function collectOutput(outputFile: string): BoundedOutput {
 		closeSync(fd);
 	}
 	flush(collapseLine(pend), false); // the file may end mid-line
-	return { head, tail, totalChars: totalChars + dropped, totalLines };
+	return { head, tail, totalChars: totalChars + dropped, totalLines, exact: true };
+}
+
+/**
+ * Fast path for huge outputs: no full pass just for exact counts. Byte-level head/tail slices,
+ * cut on line boundaries (ASCII \n cannot occur inside a multi-byte sequence, so the slices are
+ * always character-aligned), approximate size marker.
+ */
+function collectOutputFast(outputFile: string, size: number): BoundedOutput {
+	const fd = openSync(outputFile, "r");
+	try {
+		const headLen = Math.min(65_536, size);
+		const tailLen = Math.min(262_144, size);
+		const headBuf = Buffer.alloc(headLen);
+		const tailBuf = Buffer.alloc(tailLen);
+		let got = 0;
+		while (got < headLen) {
+			const n = readSync(fd, headBuf, got, headLen - got, got);
+			if (n <= 0) break;
+			got += n;
+		}
+		let tgot = 0;
+		while (tgot < tailLen) {
+			const n = readSync(fd, tailBuf, tgot, tailLen - tgot, size - tailLen + tgot);
+			if (n <= 0) break;
+			tgot += n;
+		}
+		let head = headBuf.toString("utf8", 0, got);
+		let tail = tailBuf.toString("utf8", 0, tgot);
+		const h = head.lastIndexOf("\n");
+		if (h >= 0) head = head.slice(0, h + 1); // head ends on a line boundary
+		const t = tail.indexOf("\n");
+		if (t >= 0) tail = tail.slice(t + 1); // tail starts on a line boundary
+		return { head, tail, totalChars: size, totalLines: 0, exact: false };
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /**
@@ -497,6 +551,28 @@ function collectOutput(outputFile: string): BoundedOutput {
  */
 export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { text: string; truncated: boolean } {
 	const limit = MAX_OUTPUT_CHARS;
+	const headBudget = Math.floor(limit / 3);
+	const tailBudget = limit - headBudget;
+	if (!b.exact) {
+		// fast path: pieces are already line-aligned; cap them to the budgets
+		let headPortion = b.head;
+		if (headPortion.length > headBudget) {
+			headPortion = headPortion.slice(0, headBudget);
+			const i = headPortion.lastIndexOf("\n");
+			if (i >= 0) headPortion = headPortion.slice(0, i + 1);
+		}
+		let tailPortion = b.tail;
+		if (tailPortion.length > tailBudget) {
+			tailPortion = tailPortion.slice(-tailBudget);
+			const i = tailPortion.indexOf("\n");
+			if (i >= 0) tailPortion = tailPortion.slice(i + 1);
+		}
+		const where = fullPath
+			? ` Full output: ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
+			: "";
+		const marker = `${headPortion.endsWith("\n") ? "" : "\n"}[... ~${humanBytes(b.totalChars)} omitted.${where} ...]\n`;
+		return { text: headPortion + marker + tailPortion, truncated: true };
+	}
 	if (b.totalChars <= TAIL_KEEP) return { text: b.tail, truncated: false }; // tail is the whole text
 	if (b.totalChars <= HEAD_KEEP + TAIL_KEEP) {
 		// head and tail overlap: the whole collapsed text is recoverable
@@ -505,8 +581,6 @@ export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { te
 		return truncateMiddle(whole, limit, fullPath);
 	}
 	// head and tail are disjoint: apply the same cut directly on the pieces
-	const headBudget = Math.floor(limit / 3);
-	const tailBudget = limit - headBudget;
 	let headEnd = b.head.lastIndexOf("\n", headBudget);
 	if (headEnd < headBudget / 2) headEnd = headBudget; // one very long line: cut inside it
 	else headEnd += 1;
