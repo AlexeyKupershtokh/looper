@@ -146,6 +146,7 @@ export function truncateMiddle(text: string, limit: number, fullPath?: string): 
 	const totalLines = countLines(text);
 	const lastOmitted = totalLines - countLines(tail) + (tail.startsWith("\n") ? 0 : text[tailStart - 1] === "\n" ? 0 : 1);
 	const omittedChars = tailStart - headEnd;
+	if (omittedChars <= 0) return { text: text.slice(0, limit), truncated: true }; // line boundaries left nothing to omit
 	const where = fullPath
 		? ` Full output (${totalLines} lines): ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
 		: "";
@@ -200,6 +201,34 @@ const signal = (pid: number, sig: NodeJS.Signals) => {
 		process.kill(pid, sig);
 	} catch {}
 };
+
+/** Direct children by ppid (Linux /proc); empty elsewhere. */
+function childPids(parentPid: number): number[] {
+	if (!LINUX_PROC) return [];
+	const kids: number[] = [];
+	for (const entry of readdirSync("/proc")) {
+		if (!/^\d+$/.test(entry)) continue;
+		try {
+			const stat = readFileSync(`/proc/${entry}/stat`, "utf8");
+			const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+			if (Number(fields[1]) === parentPid) kids.push(Number(entry)); // state ppid pgrp ...
+		} catch {}
+	}
+	return kids;
+}
+
+/** The job plus its descendants: wrappers like `bash -c` leave grandchildren that must not be orphaned. */
+function jobTree(rootPid: number): number[] {
+	const tree = [rootPid];
+	const queue = [rootPid];
+	while (queue.length) {
+		for (const kid of childPids(queue.shift() as number)) {
+			tree.push(kid);
+			queue.push(kid);
+		}
+	}
+	return tree;
+}
 
 /** Stop the foreground part of a command: SIGINT to the group (background jobs ignore it), then SIGKILL what is left of the foreground. */
 async function stopForeground(pgid: number, exited: () => boolean): Promise<void> {
@@ -437,7 +466,7 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		// Linux: anything in the group still alive and ignoring SIGINT is a background job we left behind.
 		const bgJobs = registerBgSurvivors(pgid);
 		const size = statSync(outputFile).size;
-		const readFd = openSync(outputFile, "r");
+		const finalFd = openSync(outputFile, "r");
 		// only what was written up to now: background jobs may keep appending. A huge output is never
 		// fully loaded into memory: head+tail around the cap are kept, the middle stays on disk.
 		const cap = Math.min(size, MAX_RESULT_BYTES);
@@ -446,20 +475,20 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		try {
 			let offset = 0;
 			while (offset < headLen) {
-				const n = readSync(readFd, buffer, offset, headLen - offset, offset);
+				const n = readSync(finalFd, buffer, offset, headLen - offset, offset);
 				if (n <= 0) break;
 				offset += n;
 			}
 			if (size > cap) {
 				let tailOff = cap - headLen;
 				while (tailOff > 0) {
-					const n = readSync(readFd, buffer, headLen, tailOff, size - tailOff);
+					const n = readSync(finalFd, buffer, headLen, tailOff, size - tailOff);
 					if (n <= 0) break;
 					tailOff -= n;
 				}
 			}
 		} finally {
-			closeSync(readFd);
+			closeSync(finalFd);
 		}
 		const output =
 			size > cap
@@ -577,7 +606,9 @@ function readTool(cwd: string) {
 		prepareArguments: (args: unknown) =>
 			requireArgs("read", alias(args, { ...PATH_ALIASES, start_line: "offset", line: "offset", lines: "limit", max_lines: "limit" }), { path: "string", offset: "first line, 1-based", limit: "number of lines" }, ["path"]),
 		async execute(id: string, params: any, abort: any, onUpdate: any, ctx: any) {
-			const result = await base.execute(id, params, abort, onUpdate, ctx);
+			// honor a cwd that changed since registration (the base captures its cwd at creation)
+			const tool = ctx?.cwd && ctx.cwd !== cwd ? createReadToolDefinition(ctx.cwd) : base;
+			const result = await tool.execute(id, params, abort, onUpdate, ctx);
 			const content = result.content.map((block: any) =>
 				block.type === "text" && block.text.startsWith("Read image file [")
 					? { ...block, text: block.text.replace(/^Read image file \[/, `Image ${params.path} [`) }
@@ -606,7 +637,9 @@ function editTool(cwd: string) {
 			return requireArgs("edit", prepared, { path: "string", edits: "list of {oldText, newText}" }, ["path", "edits"]);
 		},
 		async execute(id: string, params: any, abort: any, onUpdate: any, ctx: any) {
-			const result: any = await base.execute(id, params, abort, onUpdate, ctx);
+			// honor a cwd that changed since registration (the base captures its cwd at creation)
+			const tool = ctx?.cwd && ctx.cwd !== cwd ? createEditToolDefinition(ctx.cwd) : base;
+			const result: any = await tool.execute(id, params, abort, onUpdate, ctx);
 			const diff: string = result.details?.diff ?? "";
 			let snippet = diff.length > EDIT_SNIPPET_CHARS ? `${diff.slice(0, EDIT_SNIPPET_CHARS)}\n[... diff cut; read the file to see the rest]` : diff;
 			snippet = snippet ? `\n${snippet}` : "";
@@ -623,7 +656,9 @@ function writeTool(cwd: string) {
 		prepareArguments: (args: unknown) =>
 			requireArgs("write", alias(args, { ...PATH_ALIASES, contents: "content", text: "content", data: "content" }), { path: "string", content: "string" }, ["path", "content"]),
 		async execute(id: string, params: any, abort: any, onUpdate: any, ctx: any) {
-			const result = await base.execute(id, params, abort, onUpdate, ctx);
+			// honor a cwd that changed since registration (the base captures its cwd at creation)
+			const tool = ctx?.cwd && ctx.cwd !== cwd ? createWriteToolDefinition(ctx.cwd) : base;
+			const result = await tool.execute(id, params, abort, onUpdate, ctx);
 			const content: string = params.content ?? "";
 			const lines = countLines(content);
 			return { ...result, content: [{ type: "text", text: `Wrote ${params.path} (${lines} line${lines === 1 ? "" : "s"}, ${Buffer.byteLength(content)} bytes).` }] };
@@ -637,6 +672,17 @@ function writeTool(cwd: string) {
 
 export default function looper(pi: ExtensionAPI) {
 	const cwd = process.cwd();
+	// opportunistic: drop full-output snapshots older than a day (they are never cleaned otherwise)
+	try {
+		const cutoff = Date.now() - 24 * 3600 * 1000;
+		for (const entry of readdirSync(OUTPUT_DIR)) {
+			if (!entry.endsWith(".full.log")) continue;
+			const stale = join(OUTPUT_DIR, entry);
+			try {
+				if (statSync(stale).mtimeMs < cutoff) unlinkSync(stale);
+			} catch {}
+		}
+	} catch {}
 	pi.registerTool(bashTool() as any);
 	pi.registerTool(readTool(cwd) as any);
 	pi.registerTool(editTool(cwd) as any);
@@ -703,13 +749,14 @@ export default function looper(pi: ExtensionAPI) {
 				return;
 			}
 			const jobDesc = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
-			for (const job of selected) signal(job.pid, "SIGTERM");
+			const treeOf = (job: BgJob) => (LINUX_PROC ? jobTree(job.pid) : [job.pid]);
+			for (const job of selected) for (const pid of treeOf(job)) signal(pid, "SIGTERM");
 			const deadline = Date.now() + KILL_GRACE_MS;
 			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && isSameAliveJob(job))) {
 				await new Promise((r) => setTimeout(r, 50));
 			}
 			// SIGKILL only the same live process: a reused pid or a zombie must not be signalled.
-			for (const job of selected) if (LINUX_PROC && isSameAliveJob(job)) signal(job.pid, "SIGKILL");
+			for (const job of selected) if (LINUX_PROC && isSameAliveJob(job)) for (const pid of treeOf(job)) signal(pid, "SIGKILL");
 			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before the next prune
 			// Drop the gone entries; a job that survived SIGKILL (EPERM, D state) stays listed.
 			for (const job of selected) if (!LINUX_PROC || !isSameAliveJob(job)) removeBgJob(job.pid);

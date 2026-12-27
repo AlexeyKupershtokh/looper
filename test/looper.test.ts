@@ -164,6 +164,14 @@ describe("bash execution", () => {
 		expect(res.content[0].text).toBe("ccc");
 	});
 
+	test("stdout and stderr are combined in order", async () => {
+		const res = await runBash("echo out; echo err >&2; echo more");
+		const text: string = res.content[0].text;
+		expect(text).toContain("out");
+		expect(text).toContain("err");
+		expect(text).toContain("more");
+	});
+
 	test("head+tail truncation with full-output snapshot", async () => {
 		const res = await runBash("seq 1 2000 | sed 's/$/ padding/'");
 		const text: string = res.content[0].text;

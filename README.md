@@ -23,6 +23,7 @@ Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1
 | --- | --- |
 | `bash` timeout | Default 300 s (`LOOPER_BASH_TIMEOUT`), stated in the tool description and the prompt. A hung call can no longer eat the whole budget. |
 | `bash` timeout kill | Only the foreground is stopped: SIGINT to the process group (background jobs ignore it), then SIGKILL for what is left. Background jobs keep running — verified: a background job appended 5/5 ticks after a timed-out call. |
+| `bash` abort | Unlike a timeout, abort (Esc) SIGKILLs the whole process group, including registered background jobs: cancelling a hung call means "tear everything down". |
 | `bash` output plumbing | stdout/stderr go to a file, not a pipe: a chatty background job can neither block the call nor die of SIGPIPE. |
 | `bash` output shaping | Output over 12 000 chars (`LOOPER_MAX_OUTPUT_CHARS`) keeps 1/3 head + 2/3 tail, cut on line boundaries, with counts, the saved full-output path, and `grep -n` / `sed -n` hints. Carriage-return progress bars collapse to their last frame. |
 | `bash` live output | While the command runs, a rolling tail of its output streams into the TUI (throttled snapshots of the output file, progress bars collapsed); the returned result replaces it on completion. |
