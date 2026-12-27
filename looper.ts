@@ -10,7 +10,8 @@
  *          over LOOPER_MAX_OUTPUT_CHARS (12000) keeps 1/3 head + 2/3 tail on line boundaries, with
  *          the full output saved and a grep/sed hint. Carriage-return progress bars collapse. While
  *          the command runs, the file is polled and a throttled rolling tail streams live into the
- *          TUI via onUpdate snapshots (the returned result replaces them on completion).
+ *          TUI via onUpdate snapshots (the returned result replaces them on completion). Outputs over
+ *          8 MiB are never fully loaded into memory: head+tail only, the middle stays on disk.
  *   read   Pi's read, but an image result names its file.
  *   edit   Pi's multi-edit, but the result shows the changed lines (no bare "success").
  *   write  Pi's write, but the result says what was written.

@@ -25,7 +25,7 @@ Oppi replaces Pi's whole system prompt and ships for Pi 1.2.0. Looper keeps Pi 1
 | `bash` timeout kill | Only the foreground is stopped: SIGINT to the process group (background jobs ignore it), then SIGKILL for what is left. Background jobs keep running — verified: a background job appended 5/5 ticks after a timed-out call. |
 | `bash` abort | Unlike a timeout, abort (Esc) SIGKILLs the whole process group, including registered background jobs: cancelling a hung call means "tear everything down". |
 | `bash` output plumbing | stdout/stderr go to a file, not a pipe: a chatty background job can neither block the call nor die of SIGPIPE. |
-| `bash` output shaping | Output over 12 000 chars (`LOOPER_MAX_OUTPUT_CHARS`) keeps 1/3 head + 2/3 tail, cut on line boundaries, with counts, the saved full-output path, and `grep -n` / `sed -n` hints. Carriage-return progress bars collapse to their last frame. |
+| `bash` output shaping | Output over 12 000 chars (`LOOPER_MAX_OUTPUT_CHARS`) keeps 1/3 head + 2/3 tail, cut on line boundaries, with counts, the saved full-output path, and `grep -n` / `sed -n` hints. Carriage-return progress bars collapse to their last frame. Outputs over 8 MiB are never fully loaded: head+tail are kept in memory, the middle stays on disk. |
 | `bash` live output | While the command runs, a rolling tail of its output streams into the TUI (throttled snapshots of the output file, progress bars collapsed); the returned result replaces it on completion. |
 | background jobs visible | When a call ends, its process group is scanned (Linux `/proc`): survivors that ignore SIGINT are registered under `LOOPER_JOBS_DIR`, counted in the footer (`bg jobs: N — /looper-jobs`), and named in the result. `/looper-jobs` lists them (id, pid, owner session, uptime, command); `kill <id\|pid>` or `kill all` stops them. |
 | `bash` results | Timeout/exit notes tell the model what happened and how to recover (larger `timeout`, or `nohup CMD > /tmp/NAME.log 2>&1 &`). Runs ≥ 30 s report their duration. |
@@ -45,7 +45,7 @@ notice, edit matching and errors, structured bash results for codemode (`output`
 | --- | --- | --- |
 | `LOOPER_BASH_TIMEOUT` | `300` | Default bash timeout in seconds (max 24 h per call). |
 | `LOOPER_MAX_OUTPUT_CHARS` | `12000` | Output length before head+tail truncation kicks in. |
-| `LOOPER_OUTPUT_DIR` | `/tmp/looper-output` | Where full command output is saved. |
+| `LOOPER_OUTPUT_DIR` | `/tmp/looper-output` | Where full command output is saved; full-output snapshots older than a day are removed automatically. |
 | `LOOPER_JOBS_DIR` | `/tmp/looper-jobs` | Where background jobs are registered — one JSON file per job (`job-<pid>.json`), safe across concurrent pi sessions. |
 
 ## Install
@@ -78,8 +78,9 @@ pi -e /path/to/looper.ts                        # one-off
 `bun test` runs `test/looper.test.ts` — no model, network, or Pi install needed (Pi's host imports
 are mocked; the bash tool itself runs for real). Coverage: argument aliases and missing-argument
 errors, exit codes, timeout and abort behavior, background-job survival across a timed-out call
-(Linux), progress-bar collapsing, head+tail truncation with full-output snapshot, live streaming
-updates, edit diff output, write reporting, and prompt guideline injection.
+(Linux), process-tree kill, pid-reuse guard, output cap on huge outputs, progress-bar collapsing,
+head+tail truncation with full-output snapshot, live streaming with multi-byte text, snapshot GC,
+edit diff output, write reporting, and prompt guideline injection.
 
 Also verified end-to-end against Pi 1.10.0 (`pi -e ./looper.ts --mode json`): partial
 `tool_execution_update` events stream while a command runs, and the final result is unchanged.
@@ -102,8 +103,8 @@ other sessions. They become visible three ways:
 /looper-jobs kill all        # stop everything registered
 ```
 
-Stopping is SIGTERM with a 2 s grace, then SIGKILL. Dead entries are pruned automatically (the
-process is gone, is a zombie, or its pid was reused — starttime is verified). The footer counter
+Stopping is SIGTERM with a 2 s grace, then SIGKILL — to the job's whole process tree, so children are never orphaned. Dead entries are pruned automatically (the
+process is gone, is a zombie, or its pid was reused — starttime is verified, and a reused pid is never signalled). The footer counter
 refreshes on bash calls and `/looper-jobs` invocations, not continuously.
 
 ## Known limitations
