@@ -29,7 +29,7 @@
  * LOOPER_JOBS_DIR (default /tmp/looper-jobs).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	createEditToolDefinition,
@@ -51,6 +51,7 @@ const KILL_GRACE_MS = 2_000;
 const EDIT_SNIPPET_CHARS = 3_000;
 const STREAM_UPDATE_MS = 100; // live-view throttle for bash output, same as Pi's built-in bash
 const STREAM_READ_CHUNK = 1_048_576; // max bytes drained from the output file per poll
+const MAX_RESULT_BYTES = 8 * 1024 * 1024; // cap on output kept in memory; beyond this only head+tail is read
 const JOBS_DIR = process.env.LOOPER_JOBS_DIR || "/tmp/looper-jobs";
 const bgJobFile = (pid: number) => join(JOBS_DIR, `job-${pid}.json`);
 const LINUX_PROC = existsSync("/proc/self/stat");
@@ -205,6 +206,7 @@ async function stopForeground(pgid: number, exited: () => boolean): Promise<void
 	signal(-pgid, "SIGINT");
 	const deadline = Date.now() + KILL_GRACE_MS;
 	while (!exited() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+	if (exited()) return; // the shell is gone: a reused pgid must not receive SIGKILL
 	for (const pid of groupMembers(pgid)) if (!isBackgroundJob(pid)) signal(pid, "SIGKILL");
 	signal(pgid, "SIGKILL"); // the shell itself
 }
@@ -287,7 +289,10 @@ export function loadBgJobs(): BgJob[] {
 function addBgJob(job: BgJob): void {
 	try {
 		mkdirSync(JOBS_DIR, { recursive: true });
-		writeFileSync(bgJobFile(job.pid), JSON.stringify(job, null, 2));
+		const file = bgJobFile(job.pid);
+		const tmp = `${file}.${process.pid}.tmp`;
+		writeFileSync(tmp, JSON.stringify(job, null, 2));
+		renameSync(tmp, file); // atomic: concurrent sessions never read a half-written entry
 	} catch {}
 }
 
@@ -297,11 +302,16 @@ function removeBgJob(pid: number): void {
 	} catch {}
 }
 
+/** True while the job's process is alive, not a zombie, and the pid was not reused. */
+function isSameAliveJob(job: BgJob): boolean {
+	const state = procState(job.pid);
+	return state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
+}
+
 /** Drop entries whose process is gone or a zombie, or whose pid was reused (starttime must match). */
 function pruneBgJobs(): BgJob[] {
 	return loadBgJobs().filter((job) => {
-		const state = procState(job.pid);
-		const alive = state !== undefined && state !== "Z" && procStartTick(job.pid) === job.startedTick;
+		const alive = isSameAliveJob(job);
 		if (!alive) removeBgJob(job.pid);
 		return alive;
 	});
@@ -400,7 +410,8 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 						}
 						offset += got;
 						if (got > 0) {
-							streamed += decoder.decode(chunk.subarray(0, got));
+							// { stream: true } keeps a multi-byte character split across chunk boundaries intact
+							streamed += decoder.decode(chunk.subarray(0, got), { stream: true });
 							dirty = true;
 						}
 					}
@@ -426,26 +437,41 @@ async function runShell(command: string, cwd: string, timeoutS: number, abort?: 
 		// Linux: anything in the group still alive and ignoring SIGINT is a background job we left behind.
 		const bgJobs = registerBgSurvivors(pgid);
 		const size = statSync(outputFile).size;
-		const buffer = Buffer.alloc(size);
 		const readFd = openSync(outputFile, "r");
+		// only what was written up to now: background jobs may keep appending. A huge output is never
+		// fully loaded into memory: head+tail around the cap are kept, the middle stays on disk.
+		const cap = Math.min(size, MAX_RESULT_BYTES);
+		const headLen = size > cap ? cap >> 1 : cap; // uncapped: head is the whole output
+		const buffer = Buffer.alloc(cap);
 		try {
-			// only what was written up to now: background jobs may keep appending
 			let offset = 0;
-			while (offset < size) {
-				const n = readSync(readFd, buffer, offset, size - offset, offset);
+			while (offset < headLen) {
+				const n = readSync(readFd, buffer, offset, headLen - offset, offset);
 				if (n <= 0) break;
 				offset += n;
+			}
+			if (size > cap) {
+				let tailOff = cap - headLen;
+				while (tailOff > 0) {
+					const n = readSync(readFd, buffer, headLen, tailOff, size - tailOff);
+					if (n <= 0) break;
+					tailOff -= n;
+				}
 			}
 		} finally {
 			closeSync(readFd);
 		}
+		const output =
+			size > cap
+				? `[... output capped at ${MAX_RESULT_BYTES} bytes: head+tail kept, the middle is omitted ...]\n${buffer.toString("utf8", 0, headLen)}\n${buffer.toString("utf8", headLen)}`
+				: buffer.toString("utf8", 0, cap);
 		return {
 			exitCode: code,
 			signal: sig,
 			timedOut,
 			aborted,
 			seconds: (Date.now() - started) / 1000,
-			output: buffer.toString("utf8"),
+			output,
 			outputFile,
 			bgJobs,
 		};
@@ -503,14 +529,18 @@ function bashTool() {
 			const run = await runShell(params.command, cwd, timeoutS, abort, onStream);
 			let fullPath: string | undefined;
 			let output = collapseCarriageReturns(run.output);
-			if (output.length > MAX_OUTPUT_CHARS) {
-				fullPath = run.outputFile.replace(/\.log$/, ".full.log");
-				copyFileSync(run.outputFile, fullPath); // a snapshot: background jobs may still append to the original
-			}
 			try {
-				unlinkSync(run.outputFile);
-			} catch {}
-			output = truncateMiddle(output, MAX_OUTPUT_CHARS, fullPath).text;
+				if (output.length > MAX_OUTPUT_CHARS) {
+					fullPath = run.outputFile.replace(/\.log$/, ".full.log");
+					copyFileSync(run.outputFile, fullPath); // a snapshot: background jobs may still append to the original
+				}
+			} finally {
+				try {
+					unlinkSync(run.outputFile);
+				} catch {}
+			}
+			const cut = truncateMiddle(output, MAX_OUTPUT_CHARS, fullPath);
+			output = cut.text;
 			const notes: string[] = [];
 			if (run.aborted) notes.push("[command aborted]");
 			else if (run.timedOut)
@@ -531,7 +561,7 @@ function bashTool() {
 			return {
 				content: [{ type: "text" as const, text }],
 				details: { exitCode: run.exitCode, timedOut: run.timedOut, seconds: run.seconds, fullOutputPath: fullPath },
-				structuredContent: { output: run.output, truncated: run.output.length > MAX_OUTPUT_CHARS, exit_code: run.exitCode ?? -1, wall_time_seconds: run.seconds, ...(fullPath ? { full_output_path: fullPath } : {}) },
+				structuredContent: { output, truncated: cut.truncated, exit_code: run.exitCode ?? -1, wall_time_seconds: run.seconds, ...(fullPath ? { full_output_path: fullPath } : {}) },
 				isError: run.aborted || run.timedOut || run.exitCode !== 0,
 			};
 		},
@@ -623,8 +653,8 @@ export default function looper(pi: ExtensionAPI) {
 			const items = [
 				{ value: "kill", label: "kill — stop selected jobs" },
 				...jobs.flatMap((job, i) => [
-					{ value: String(i + 1), label: `#${i + 1} pid ${job.pid} ${job.cmd.slice(0, 40)}` },
-					{ value: String(job.pid), label: `kill pid ${job.pid}` },
+					{ value: `kill ${i + 1}`, label: `#${i + 1} pid ${job.pid} ${job.cmd.slice(0, 40)}` },
+					{ value: `kill ${job.pid}`, label: `kill pid ${job.pid}` },
 				]),
 				{ value: "kill all", label: "kill all background jobs" },
 			];
@@ -675,12 +705,14 @@ export default function looper(pi: ExtensionAPI) {
 			const jobDesc = (job: BgJob) => `pid ${job.pid}${job.cmd ? ` (${job.cmd.slice(0, 40)})` : ""}`;
 			for (const job of selected) signal(job.pid, "SIGTERM");
 			const deadline = Date.now() + KILL_GRACE_MS;
-			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && existsSync(`/proc/${job.pid}`))) {
+			while (Date.now() < deadline && selected.some((job) => LINUX_PROC && isSameAliveJob(job))) {
 				await new Promise((r) => setTimeout(r, 50));
 			}
-			for (const job of selected) if (LINUX_PROC && existsSync(`/proc/${job.pid}`)) signal(job.pid, "SIGKILL");
-			for (const job of selected) removeBgJob(job.pid);
+			// SIGKILL only the same live process: a reused pid or a zombie must not be signalled.
+			for (const job of selected) if (LINUX_PROC && isSameAliveJob(job)) signal(job.pid, "SIGKILL");
 			await new Promise((r) => setTimeout(r, 300)); // let the kernel reap before the next prune
+			// Drop the gone entries; a job that survived SIGKILL (EPERM, D state) stays listed.
+			for (const job of selected) if (!LINUX_PROC || !isSameAliveJob(job)) removeBgJob(job.pid);
 			notify(`Stopped ${selected.length} background job(s): ${selected.map(jobDesc).join(", ")}.`, "info");
 			refreshStatus();
 		},

@@ -25,8 +25,14 @@ function fakeBase(name: string) {
 		description: `${name} (test stub)`,
 		parameters: {} as any,
 		async execute(_id: string, params: any) {
-			if (name === "read") return { content: [{ type: "text", text: "Read image file [image/png]" }], details: {}, isError: false };
-			if (name === "edit") return { content: [{ type: "text", text: "ok" }], details: { diff: "- old line\n+ new line" }, isError: false };
+			if (name === "read") {
+				const isImage = typeof params?.path === "string" && /\.(png|jpe?g|gif|webp|bmp)$/i.test(params.path);
+				return { content: [{ type: "text", text: isImage ? "Read image file [image/png]" : "plain text content" }], details: {}, isError: false };
+			}
+			if (name === "edit") {
+				const filler = "- removed line\n+ added line\n".repeat(150); // > EDIT_SNIPPET_CHARS, exercises the diff cap
+				return { content: [{ type: "text", text: "ok" }], details: { diff: `- old line\n+ new line\n${filler}` }, isError: false };
+			}
 			return { content: [], details: {}, isError: false }; // write
 		},
 	};
@@ -173,6 +179,14 @@ describe("bash execution", () => {
 		expect(res.structuredContent.full_output_path).toBe(full);
 	});
 
+	test("huge output is capped in memory, head+tail kept", async () => {
+		const res = await runBash("head -c 9000000 /dev/zero | tr '\\0' 'x'"); // 9 MB > MAX_RESULT_BYTES
+		const text: string = res.content[0].text;
+		expect(text).toContain("output capped at 8388608 bytes");
+		expect(text.length).toBeLessThan(20_000); // head+tail only, never the whole 9 MB
+		expect(res.structuredContent.truncated).toBe(true);
+	}, 60_000);
+
 	test("timeout stops the call and explains recovery", async () => {
 		const started = Date.now();
 		const res = await runBash("sleep 5", { timeout: 1 });
@@ -247,9 +261,9 @@ describe("read/edit/write wrapping", () => {
 	});
 
 	test("read leaves non-image text untouched", async () => {
-		// the stub always returns an image block; the mapping must only touch that prefix
+		// the stub returns a plain-text block for non-image paths; the mapping must not touch it
 		const res = await tools.read.execute("id", { path: "/x" }, undefined, undefined, { cwd: workdir });
-		expect(res.content[0].text.startsWith("Image /x [")).toBe(true);
+		expect(res.content[0].text).toBe("plain text content");
 	});
 
 	test("edit result shows changed lines and caps the diff", async () => {
@@ -258,6 +272,7 @@ describe("read/edit/write wrapping", () => {
 		expect(res.content[0].text).toContain("Changed lines (- old, + new):");
 		expect(res.content[0].text).toContain("- old line");
 		expect(res.content[0].text).toContain("+ new line");
+		expect(res.content[0].text).toContain("[... diff cut"); // the long diff is capped
 	});
 
 	test("write reports lines and bytes", async () => {
@@ -356,15 +371,18 @@ describe.skipIf(process.platform !== "linux")("background jobs", () => {
 		for (const job of fresh) await commands["looper-jobs"].handler(`kill ${job.pid}`, { ui: fakeUi([]) });
 	}, 20_000);
 
-	test("argument completion offers kill, list ids and pids", async () => {
+	test("argument completion offers runnable kill commands", async () => {
 		const before = new Set(loadBgJobs().map((job) => job.pid));
 		await runBash("(sleep 30) & true");
 		const job = loadBgJobs().find((entry) => !before.has(entry.pid));
 		expect(job).toBeDefined();
+		const id = loadBgJobs().findIndex((entry) => entry.pid === job!.pid) + 1;
 		const completions = commands["looper-jobs"].getArgumentCompletions;
-		expect(completions("k").map((item: any) => item.value)).toContain("kill");
-		expect(completions("").map((item: any) => item.value)).toContain(String(job!.pid));
-		expect(completions("1").map((item: any) => item.value)).toContain("1"); // id #1 is always offered
+		const values = (prefix: string) => completions(prefix).map((item: any) => item.value);
+		expect(values("k")).toContain("kill");
+		expect(values("kill ")).toContain(`kill ${id}`); // id completion is directly runnable
+		expect(values("kill ")).toContain(`kill ${job!.pid}`);
+		expect(values("kill ")).toContain("kill all");
 	}, 20_000);
 
 	test("registered command lines stay single-line", async () => {

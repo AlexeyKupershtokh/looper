@@ -87,7 +87,7 @@ Also verified end-to-end against Pi 1.10.0 (`pi -e ./looper.ts --mode json`): pa
 
 Jobs started with `&` that outlive their bash call are no longer silent. On Linux each call's process
 group is scanned when the call ends; survivors that ignore SIGINT (what bash gives async jobs) are
-registered under `LOOPER_BG_DIR` — one JSON file per job, so several pi sessions at once never
+registered under `LOOPER_JOBS_DIR` — one JSON file per job, so several pi sessions at once never
 overwrite each other: a dev server left by a paused project stays visible (and killable) from your
 other sessions. They become visible three ways:
 
