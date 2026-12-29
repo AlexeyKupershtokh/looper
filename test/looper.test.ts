@@ -226,12 +226,23 @@ describe("bash execution", () => {
 
 	test("huge output is bounded in memory, head+tail kept", async () => {
 		// 9 MB single-line output: the file is streamed, never held whole; the result stays small
-		const res = await runBash("head -c 9000000 /dev/zero | tr '\\0' 'x'");
+		const res = await runBash("printf 'prefix:'; head -c 9000000 /dev/zero | tr '\\0' 'x'; printf ':suffix'");
 		const text: string = res.content[0].text;
-		expect(text).toContain("chars omitted");
+		expect(text.startsWith("prefix:")).toBe(true);
+		expect(text.endsWith(":suffix")).toBe(true);
+		expect(text).toContain("8988014 chars omitted (lines 1-1 of 1)");
 		expect(text.length).toBeLessThan(20_000); // head+tail only, never the whole 9 MB
 		expect(res.structuredContent.truncated).toBe(true);
 	}, 60_000);
+
+	test("a CR after a multi-megabyte frame restores the preceding lines and their counts", async () => {
+		// End the fifth 1 MiB chunk with CR. The next chunk replaces the entire long frame.
+		const bytes = 5 * 1024 * 1024 - "top\n".length - 1;
+		const res = await runBash(`printf 'top\\n'; head -c ${bytes} /dev/zero | tr '\\0' 'x'; printf '\\rdone\\r\\nend\\r\\r'`);
+		expect(res.structuredContent.output).toBe("top\ndone\nend");
+		expect(res.structuredContent.truncated).toBe(false);
+		expect(res.details.fullOutputPath).toBeUndefined();
+	}, 30_000);
 
 	test("output just over the limit truncates with exact counts", async () => {
 		// 13 000 chars > 12 000 limit: the marker must report the true omitted count
