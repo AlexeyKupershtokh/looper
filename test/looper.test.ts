@@ -320,6 +320,17 @@ describe("bash execution", () => {
 		expect(existsSync(res.details.fullOutputPath)).toBe(true);
 	}, 60_000);
 
+	test("huge output retains both ends of a long line between two newlines", async () => {
+		// The 4,000 / 8,000 character cuts each fall in the middle of a surrogate pair.
+		const res = await runBash("printf 'header\\n%03992d🚀' 0; head -c 70000000 /dev/zero | tr '\\0' 'x'; printf '🚀%07995dend\\n' 0");
+		const output = res.structuredContent.output;
+		expect(output.startsWith("header\n000")).toBe(true);
+		expect(output.endsWith("000end\n")).toBe(true);
+		expect(Buffer.from(output).toString("utf8")).toBe(output);
+		expect(output).toContain("~70 MB omitted");
+		expect(output.length).toBeLessThan(20_000);
+	}, 60_000);
+
 	test("huge CR output that collapses small is NOT marked truncated (review bug 2)", async () => {
 		// 20 000 progress frames: raw output is ~240 KB, collapsed output is one short line.
 		// The old code flagged truncated:true and saved a full snapshot for this; now it must not.
