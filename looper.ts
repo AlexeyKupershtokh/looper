@@ -501,9 +501,8 @@ function collectOutput(outputFile: string): BoundedOutput {
 }
 
 /**
- * Fast path for huge outputs: no full pass just for exact counts. Byte-level head/tail slices,
- * cut on line boundaries (ASCII \n cannot occur inside a multi-byte sequence, so the slices are
- * always character-aligned), approximate size marker.
+ * Fast path for huge outputs: decode two byte windows without splitting UTF-8 characters.
+ * Align to lines once, when the final character budgets are known.
  */
 function collectOutputFast(outputFile: string, size: number): BoundedOutput {
 	const fd = openSync(outputFile, "r");
@@ -524,12 +523,11 @@ function collectOutputFast(outputFile: string, size: number): BoundedOutput {
 			if (n <= 0) break;
 			tgot += n;
 		}
-		let head = headBuf.toString("utf8", 0, got);
-		let tail = tailBuf.toString("utf8", 0, tgot);
-		const h = head.lastIndexOf("\n");
-		if (h >= 0) head = head.slice(0, h + 1); // head ends on a line boundary
-		const t = tail.indexOf("\n");
-		if (t >= 0) tail = tail.slice(t + 1); // tail starts on a line boundary
+		// Leave an incomplete final character buffered, and skip initial continuation bytes.
+		const head = new TextDecoder().decode(headBuf.subarray(0, got), { stream: true });
+		let start = 0;
+		while (start < tgot && (tailBuf[start] & 0xc0) === 0x80) start++;
+		const tail = tailBuf.toString("utf8", start, tgot);
 		return { head, tail, totalChars: size, totalLines: 0, exact: false };
 	} finally {
 		closeSync(fd);
@@ -545,18 +543,18 @@ export function assembleBoundedOutput(b: BoundedOutput, fullPath?: string): { te
 	const headBudget = Math.floor(limit / 3);
 	const tailBudget = limit - headBudget;
 	if (!b.exact) {
-		// fast path: pieces are already line-aligned; cap them to the budgets
-		let headPortion = b.head;
-		if (headPortion.length > headBudget) {
-			headPortion = headPortion.slice(0, headBudget);
-			const i = headPortion.lastIndexOf("\n");
-			if (i >= 0) headPortion = headPortion.slice(0, i + 1);
-		}
-		let tailPortion = b.tail;
-		if (tailPortion.length > tailBudget) {
-			tailPortion = tailPortion.slice(-tailBudget);
-			const i = tailPortion.indexOf("\n");
-			if (i >= 0) tailPortion = tailPortion.slice(i + 1);
+		// As on the exact path, keep a partial line if aligning would discard most of a
+		// window. In particular a single final newline must not erase the entire tail.
+		let headPortion = b.head.slice(0, headBudget);
+		const h = headPortion.lastIndexOf("\n");
+		if (h >= headPortion.length / 2) headPortion = headPortion.slice(0, h + 1);
+		else if (/[\uD800-\uDBFF]$/.test(headPortion)) headPortion = headPortion.slice(0, -1);
+		let tailPortion = b.tail.slice(-tailBudget);
+		const t = tailPortion.indexOf("\n");
+		if (t >= 0 && t < tailPortion.length / 2) {
+			tailPortion = tailPortion.slice(t + 1);
+		} else if (/^[\uDC00-\uDFFF]/.test(tailPortion)) {
+			tailPortion = tailPortion.slice(1);
 		}
 		const where = fullPath
 			? ` Full output: ${fullPath}. Search it with grep -n PATTERN ${fullPath}, or print a range with sed -n 'START,ENDp' ${fullPath}.`
